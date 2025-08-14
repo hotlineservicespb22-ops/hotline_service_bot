@@ -1,0 +1,1061 @@
+# -*- coding: utf-8 -*-
+import logging
+import random
+import sqlite3
+import telegram.error
+import asyncio
+import traceback
+from typing import Optional
+from typing import List
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    InputMediaPhoto, InputMediaVideo
+)
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    ConversationHandler, MessageHandler, ContextTypes, filters
+)
+   
+# Конфигурация
+BOT_TOKEN = "8247681061:AAGEQHEbdA6eRlkQCaldaQpS9aCU86sJGvk"
+DB_NAME = "service_requests.db"
+ADMIN_IDS: List[str] = ["7039700975"]
+
+STATUS_NEW, STATUS_IN_PROGRESS, STATUS_COMPLETED = 'new', 'in_progress', 'completed'
+(
+    CREATE_COMPANY, CREATE_DESCRIPTION, CREATE_MEDIA, CREATE_LABEL,
+    REGISTER_NAME, REGISTER_PHONE, ENGINEER_REPLY
+) = range(7)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+    filename="bot.log"
+)
+logger = logging.getLogger(__name__)
+
+# База данных
+def get_db_connection() -> sqlite3.Connection:
+    return sqlite3.connect(DB_NAME)
+
+def init_db() -> None:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id INTEGER PRIMARY KEY,
+            request_id TEXT UNIQUE,
+            username TEXT,
+            user_id INTEGER,
+            chat_id INTEGER,
+            first_name TEXT,
+            last_name TEXT,
+            company_name TEXT,
+            problem_description TEXT,
+            status TEXT DEFAULT 'new',
+            engineer_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS media (
+            id INTEGER PRIMARY KEY,
+            request_id TEXT,
+            file_type TEXT,
+            file_id TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS engineers (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER UNIQUE,
+            chat_id INTEGER,
+            full_name TEXT,
+            phone TEXT,
+            is_active BOOLEAN DEFAULT 1
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY,
+            request_id TEXT,
+            from_user INTEGER,
+            message_text TEXT,
+            sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.commit()
+    conn.close()
+    
+async def safe_send_to_client(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    request_id: str = None,
+    max_retries: int = 3
+) -> bool:
+    """Улучшенная отправка сообщений с обработкой ошибок"""
+    for attempt in range(max_retries):
+        try:
+            # Проверка активности чата
+            await context.bot.send_chat_action(
+                chat_id=chat_id,
+                action="typing"
+            )
+            
+            # Отправка сообщения
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="MarkdownV2",
+                disable_web_page_preview=True
+            )
+            return True
+            
+        except telegram.error.RetryAfter as e:
+            wait_time = e.retry_after + 2
+            logger.warning(f"Лимит запросов. Ждем {wait_time} сек...")
+            await asyncio.sleep(wait_time)
+            
+        except telegram.error.BadRequest as e:
+            error_msg = f"Ошибка отправки: {str(e)}"
+            if "chat not found" in str(e):
+                error_msg = f"Чат {chat_id} не найден"
+            logger.error(error_msg)
+            return False
+            
+        except Exception as e:
+            logger.error(f"Попытка {attempt + 1} не удалась: {str(e)}")
+            logger.error(traceback.format_exc())  # Полный traceback ошибки
+            if attempt == max_retries - 1:
+                return False
+            await asyncio.sleep(1)
+    
+    return False
+
+# Роли
+def is_admin(user_id: str) -> bool:
+    return user_id in ADMIN_IDS
+
+def is_engineer(user_id: str) -> bool:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM engineers WHERE user_id=? AND is_active=1", (user_id,))
+    result = cur.fetchone() is not None
+    conn.close()
+    return result
+
+# Основные команды
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if is_admin(user_id):
+        await show_admin_panel(update, context)
+    elif is_engineer(user_id):
+        await show_engineer_panel(update, context)
+    else:
+        keyboard = [
+            [InlineKeyboardButton("📝 Создать заявку", callback_data="create_request")],
+            [InlineKeyboardButton("👨‍🔧 Стать инженером", callback_data="register_engineer")]
+        ]
+        await update.message.reply_text(
+            "Добро пожаловать! Выберите действие:",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+# Создание заявки
+async def create_request_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if 'new_request' in context.user_data:
+        await query.edit_message_text("У вас уже есть незавершённая заявка.")
+        return ConversationHandler.END
+    context.user_data['new_request'] = {'media': [], 'chat_id': update.effective_chat.id}
+    await query.edit_message_text("Введите название вашей компании:")
+    return CREATE_COMPANY
+
+async def capture_company(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['new_request']['company_name'] = update.message.text.strip()
+    await update.message.reply_text("Опишите проблему:")
+    return CREATE_DESCRIPTION
+
+async def capture_description(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['new_request']['problem_description'] = update.message.text.strip()
+    await update.message.reply_text("Пришлите фото/видео проблемы:")
+    return CREATE_MEDIA
+
+async def capture_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    data = context.user_data['new_request']
+    if update.message.photo:
+        data['media'].append(('problem_photo', update.message.photo[-1].file_id))
+    elif update.message.video:
+        data['media'].append(('problem_video', update.message.video.file_id))
+    else:
+        await update.message.reply_text("Нужно фото или видео.")
+        return CREATE_MEDIA
+    await update.message.reply_text("Теперь отправьте фото шильдика:")
+    return CREATE_LABEL
+
+async def capture_label(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    data = context.user_data['new_request']
+    if update.message.photo:
+        data['media'].append(('machine_label', update.message.photo[-1].file_id))
+    else:
+        await update.message.reply_text("Нужно фото шильдика.")
+        return CREATE_LABEL
+
+    # Сохраняем данные пользователя
+    user = update.effective_user
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        # Добавляем/обновляем данные пользователя
+        cur.execute("""
+            INSERT OR REPLACE INTO users (id, username, first_name, last_name)
+            VALUES (?, ?, ?, ?)
+        """, (user.id, user.username, user.first_name, user.last_name))
+        
+        # Создаем заявку
+        request_id = f"REQ-{random.randint(10000, 99999)}"
+        cur.execute(
+            "INSERT INTO requests (request_id, user_id, chat_id, company_name, problem_description) VALUES (?, ?, ?, ?, ?)",
+            (request_id, user.id, data['chat_id'], data['company_name'], data['problem_description'])
+        )
+        
+        # Сохраняем медиафайлы
+        for mtype, fid in data['media']:
+            cur.execute(
+                "INSERT INTO media (request_id, file_type, file_id) VALUES (?, ?, ?)",
+                (request_id, mtype, fid)
+            )
+        
+        conn.commit()
+        try:
+            # Уведомление клиенту
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=(
+                    f"✅ <b>Заявка #{request_id} создана!</b>\n\n"
+                    f"🏢 <b>Компания:</b> {data['company_name']}\n"
+                    f"📝 <b>Описание:</b> {data['problem_description']}\n\n"
+                    "Мы уже ищем инженера для решения вашей проблемы."
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "✏️ Добавить информацию", 
+                        callback_data=f"add_info_{request_id}"
+                    )]
+                ])
+            )
+        except Exception as e:
+            logger.error(f"Ошибка уведомления клиента: {str(e)}")
+
+        # Уведомляем инженеров
+        await notify_engineers(request_id, context)  # Исправлено: убран лишний аргумент
+        
+    except sqlite3.Error as e:
+        logger.error(f"Ошибка базы данных: {str(e)}")
+        await update.message.reply_text("❌ Ошибка при сохранении заявки")
+    except Exception as e:
+        logger.error(f"Неизвестная ошибка: {str(e)}")
+        await update.message.reply_text("❌ Произошла непредвиденная ошибка")
+    finally:
+        conn.close()
+        context.user_data.pop('new_request', None)
+    
+    return ConversationHandler.END
+
+# Регистрация инженера
+async def register_engineer_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("Введите ваше полное имя:")
+    return REGISTER_NAME
+
+async def capture_engineer_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['engineer_registration'] = {'full_name': update.message.text.strip()}
+    await update.message.reply_text("Введите номер телефона:")
+    return REGISTER_PHONE
+
+async def capture_engineer_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    data = context.user_data['engineer_registration']
+    phone = update.message.text.strip()
+    full_name = data.get('full_name')
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO engineers (user_id, chat_id, full_name, phone) VALUES (?, ?, ?, ?)",
+            (user_id, chat_id, full_name, phone)
+        )
+        conn.commit()
+        await update.message.reply_text("Вы зарегистрированы как инженер.")
+    except sqlite3.IntegrityError:
+        await update.message.reply_text("Вы уже зарегистрированы.")
+    finally:
+        conn.close()
+        context.user_data.pop('engineer_registration', None)
+    return ConversationHandler.END
+
+# Панель инженера
+async def show_engineer_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM requests WHERE status=?", (STATUS_NEW,))
+    new_count = cur.fetchone()[0]
+    cur.execute("SELECT COUNT(*) FROM requests WHERE status=? AND engineer_id=?", (STATUS_IN_PROGRESS, user_id))
+    my_count = cur.fetchone()[0]
+    conn.close()
+    
+    keyboard = [
+        [InlineKeyboardButton(f"Новые заявки ({new_count})", callback_data="list_new")],
+        [InlineKeyboardButton(f"Мои заявки ({my_count})", callback_data="list_my")],
+        [InlineKeyboardButton("Назад", callback_data="back_to_main")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text("Панель инженера", reply_markup=reply_markup)
+    else:
+        await update.message.reply_text("Панель инженера", reply_markup=reply_markup)
+
+# Работа с заявками
+async def list_new_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT request_id, company_name FROM requests WHERE status=?", (STATUS_NEW,))
+    requests = cur.fetchall()
+    conn.close()
+    
+    if not requests:
+        await update.callback_query.edit_message_text(
+            "Нет новых заявок.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="back_to_engineer")]])
+        )
+        return
+    
+    keyboard = []
+    for req_id, company in requests:
+        keyboard.append([InlineKeyboardButton(f"{req_id} - {company}", callback_data=f"view_{req_id}")])
+    keyboard.append([InlineKeyboardButton("Назад", callback_data="back_to_engineer")])
+    
+    await update.callback_query.edit_message_text(
+        "Новые заявки:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def list_my_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT request_id, company_name FROM requests WHERE status=? AND engineer_id=?", (STATUS_IN_PROGRESS, user_id))
+    requests = cur.fetchall()
+    conn.close()
+    
+    if not requests:
+        await update.callback_query.edit_message_text(
+            "У вас нет заявок в работе.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="back_to_engineer")]])
+        )
+        return
+    
+    keyboard = []
+    for req_id, company in requests:
+        keyboard.append([InlineKeyboardButton(f"{req_id} - {company}", callback_data=f"view_{req_id}")])
+    keyboard.append([InlineKeyboardButton("Назад", callback_data="back_to_engineer")])
+    
+    await update.callback_query.edit_message_text(
+        "Ваши заявки:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def view_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, req_id = query.data.split('_', 1)
+    
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        # Получаем данные о заявке и клиенте
+        cur.execute("""
+            SELECT r.company_name, r.problem_description, r.status, 
+                   r.engineer_id, r.user_id, u.username, u.first_name, u.last_name
+            FROM requests r
+            LEFT JOIN users u ON r.user_id = u.id
+            WHERE r.request_id = ?
+        """, (req_id,))
+        row = cur.fetchone()
+        
+        if not row:
+            await query.edit_message_text("❌ Заявка не найдена")
+            return
+            
+        company, description, status, engineer_id, user_id, username, first_name, last_name = row
+        
+        # Формируем информацию о клиенте
+        client_info = []
+        if username:
+            client_info.append(f"👤 @{username}")
+        if first_name or last_name:
+            client_info.append(f"🆔 {first_name or ''} {last_name or ''}".strip())
+        client_info_str = "\n".join(client_info) if client_info else "Анонимный пользователь"
+        
+        # Получаем медиафайлы заявки
+        cur.execute("SELECT file_type, file_id FROM media WHERE request_id=?", (req_id,))
+        media_files = cur.fetchall()
+        
+        # Формируем текст заявки
+        text = (
+            f"📄 <b>Заявка #{req_id}</b>\n"
+            f"🏢 <b>Компания:</b> {company}\n"
+            f"👤 <b>Клиент:</b> {client_info_str}\n"
+            f"📝 <b>Описание:</b>\n{description}\n"
+            f"🔄 <b>Статус:</b> {status}"
+        )
+        
+        # Формируем клавиатуру в зависимости от статуса
+        keyboard = []
+        if status == STATUS_NEW:
+            keyboard.append([InlineKeyboardButton("✅ Взять заявку", callback_data=f"take_{req_id}")])
+        elif status == STATUS_IN_PROGRESS and str(update.effective_user.id) == str(engineer_id):
+            keyboard.append([
+                InlineKeyboardButton("💬 Ответить", callback_data=f"reply_{req_id}"),
+                InlineKeyboardButton("✔️ Завершить", callback_data=f"complete_{req_id}")
+            ])
+        keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data="back_to_engineer")])
+        
+        # Отправляем медиафайлы (если есть)
+        if media_files:
+            media_group = []
+            for i, (file_type, file_id) in enumerate(media_files):
+                if file_type in ('problem_photo', 'machine_label'):
+                    media = InputMediaPhoto(file_id, caption=text if i == 0 else None)
+                elif file_type == 'problem_video':
+                    media = InputMediaVideo(file_id, caption=text if i == 0 else None)
+                media_group.append(media)
+            
+            try:
+                await context.bot.send_media_group(
+                    chat_id=update.effective_chat.id,
+                    media=media_group
+                )
+                await query.edit_message_text(
+                    "Выберите действие:",
+                    reply_markup=InlineKeyboardMarkup(keyboard)
+                )
+            except Exception as e:
+                logger.error(f"Ошибка отправки медиа: {e}")
+                await query.edit_message_text(
+                    text,
+                    reply_markup=InlineKeyboardMarkup(keyboard)
+                )
+        else:
+            await query.edit_message_text(
+                text,
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+            
+    except Exception as e:
+        logger.error(f"Ошибка в view_request: {e}")
+        await query.edit_message_text(
+            "⚠️ Произошла ошибка при загрузке заявки",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад", callback_data="back_to_engineer")]])
+        )
+
+async def take_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, req_id = query.data.split('_', 1)
+    user_id = update.effective_user.id
+    
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE requests SET status=?, engineer_id=? WHERE request_id=? AND status=?",
+        (STATUS_IN_PROGRESS, user_id, req_id, STATUS_NEW)
+    )
+    conn.commit()
+    
+    if cur.rowcount == 0:
+        await query.edit_message_text(
+            "Не удалось взять заявку. Возможно, её уже взял другой инженер.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="list_new")]])
+        )
+    else:
+        await query.edit_message_text(
+            f"Вы взяли заявку {req_id}.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("К заявке", callback_data=f"view_{req_id}")]])
+        )
+    conn.close()
+
+async def complete_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, req_id = query.data.split('_', 1)
+    
+    keyboard = [
+        [InlineKeyboardButton("✅ Да, завершить", callback_data=f"confirm_complete_{req_id}")],
+        [InlineKeyboardButton("❌ Отмена", callback_data=f"view_{req_id}")]
+    ]
+    await query.edit_message_text(
+        f"Завершить заявку {req_id}?",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def confirm_completion(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, _, req_id = query.data.split('_', 2)
+    user_id = update.effective_user.id
+    
+    conn = get_db_connection()
+    cur = conn.cursor()
+    
+    try:
+        # 1. Обновляем статус заявки
+        cur.execute(
+            "UPDATE requests SET status=? WHERE request_id=? AND engineer_id=?",
+            (STATUS_COMPLETED, req_id, user_id)
+        )
+        
+        # 2. Получаем данные клиента
+        cur.execute(
+            "SELECT user_id, chat_id FROM requests WHERE request_id=?",
+            (req_id,)
+        )
+        client_data = cur.fetchone()
+        
+        if not client_data:
+            await query.edit_message_text("Ошибка: данные клиента не найдены")
+            return
+            
+        client_id, client_chat_id = client_data
+        
+        # 3. Получаем имя инженера
+        cur.execute(
+            "SELECT full_name FROM engineers WHERE user_id=?",
+            (user_id,)
+        )
+        engineer_name = cur.fetchone()[0] or "Инженер"
+        
+        # 4. Отправляем уведомление клиенту
+        try:
+            await context.bot.send_message(
+                chat_id=client_chat_id,
+                text=f"✅ Ваша заявка {req_id} завершена\n\n"
+                     f"👨‍🔧 Исполнитель: {engineer_name}\n"
+                     f"Спасибо, что воспользовались нашим сервисом!"
+            )
+        except Exception as e:
+            logger.error(f"Не удалось уведомить клиента {client_id}: {e}")
+        
+        conn.commit()
+        
+        await query.edit_message_text(
+            f"Заявка {req_id} завершена. Клиент уведомлён.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Назад к списку", callback_data="list_my")]]
+            )
+        )
+        
+    except Exception as e:
+        logger.error(f"Ошибка при завершении заявки: {e}")
+        await query.edit_message_text(
+            "⚠️ Произошла ошибка при завершении заявки",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Назад", callback_data=f"view_{req_id}")]]
+            )
+        )
+    finally:
+        conn.close()
+
+async def check_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Временная команда для диагностики"""
+    user_id = update.effective_user.id
+    conn = get_db_connection()
+    cur = conn.cursor()
+    
+    # Для клиентов
+    cur.execute("""
+        SELECT request_id, chat_id, user_id 
+        FROM requests 
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+    """, (user_id,))
+    client_data = cur.fetchone()
+    
+    # Для инженеров
+    cur.execute("SELECT chat_id FROM engineers WHERE user_id = ?", (user_id,))
+    engineer_data = cur.fetchone()
+    
+    conn.close()
+    
+    text = [
+        "🔍 Ваши chat_id:",
+        f"👤 Ваш user_id: {user_id}",
+        f"🆔 Текущий chat_id: {update.effective_chat.id}"
+    ]
+    
+    if client_data:
+        text.append("\n📦 Данные заявки:")
+        text.append(f"• request_id: {client_data[0]}")
+        text.append(f"• chat_id в базе: {client_data[1]}")
+        text.append(f"• user_id в базе: {client_data[2]}")
+    
+    if engineer_data:
+        text.append("\n🔧 Данные инженера:")
+        text.append(f"• chat_id в базе: {engineer_data[0]}")
+    
+    await update.message.reply_text("\n".join(text))
+
+# Ответы на заявки
+async def init_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    req_id = query.data.split('_')[1]
+    client_chat_id, client_user_id = await check_client_chat(req_id, context)
+    
+    if not client_chat_id:
+        await query.edit_message_text("❌ Чат с клиентом недоступен")
+        return ConversationHandler.END
+
+    context.user_data['replying_to'] = req_id
+    await query.edit_message_text(
+        "Введите ваш ответ клиенту:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Отменить", callback_data=f"view_{req_id}")]
+        ])
+    )
+    return ENGINEER_REPLY
+
+async def send_to_client(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    request_id: str = None
+) -> bool:
+    """
+    Отправляет сообщение клиенту с обработкой ошибок
+    Возвращает True если отправка успешна
+    """
+    try:
+        # Проверяем возможность отправки
+        await context.bot.send_chat_action(
+            chat_id=chat_id,
+            action="typing"
+        )
+        
+        # Отправляем сообщение
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML"
+        )
+        logger.info(f"Сообщение клиенту {chat_id} отправлено")
+        return True
+        
+    except Exception as e:
+        error_msg = f"Ошибка отправки клиенту {chat_id}: {str(e)}"
+        if "bot was blocked" in str(e):
+            error_msg = f"Клиент {chat_id} заблокировал бота"
+        elif "chat not found" in str(e):
+            error_msg = f"Чат {chat_id} не найден"
+            
+        logger.error(error_msg)
+        return False
+        
+async def handle_engineer_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Проверка контекста
+    if 'replying_to' not in context.user_data:
+        await update.message.reply_text("❌ Сессия устарела, начните заново")
+        return ConversationHandler.END
+
+    req_id = context.user_data['replying_to']
+    engineer_id = update.effective_user.id
+    message_text = update.message.text
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        
+        # 1. Получаем полные данные
+        cur.execute("""
+            SELECT 
+                r.chat_id, r.user_id, 
+                e.full_name, r.company_name,
+                r.problem_description
+            FROM requests r
+            LEFT JOIN engineers e ON e.user_id = ?
+            WHERE r.request_id = ?
+        """, (engineer_id, req_id))
+        
+        data = cur.fetchone()
+        if not data:
+            await update.message.reply_text("⚠️ Заявка не найдена")
+            return ConversationHandler.END
+
+        client_chat_id, client_user_id, engineer_name, company, problem = data
+
+        # 2. Форматируем сообщение
+        msg_text = f"""
+📬 *Новый ответ по заявке* #{req_id.replace('-', r'\-')}
+🏢 *Компания:* {company.replace('-', r'\-')}
+🔧 *Инженер:* {engineer_name.replace('-', r'\-') if engineer_name else 'Не указан'}
+
+*Описание проблемы:*
+{problem.replace('-', r'\-')}
+
+💬 *Ответ:*
+{message_text.replace('-', r'\-')}
+
+_Для продолжения диалога просто ответьте в этот чат_
+        """.strip()
+
+        # 3. Отправка с гарантированной доставкой
+        success = await safe_send_to_client(
+            context=context,
+            chat_id=client_chat_id,
+            text=msg_text,
+            request_id=req_id
+        )
+
+        # 4. Обработка результата
+        if success:
+            # Сохраняем в историю
+            cur.execute("""
+                INSERT INTO messages 
+                (request_id, from_user, message_text, status)
+                VALUES (?, ?, ?, 'delivered')
+            """, (req_id, engineer_id, message_text))
+            
+            # Обновляем статус заявки
+            cur.execute("""
+                UPDATE requests 
+                SET status = 'client_response_expected'
+                WHERE request_id = ?
+            """, (req_id,))
+            
+            conn.commit()
+            
+            await update.message.reply_text(
+                "✅ Сообщение доставлено клиенту",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 К заявке", callback_data=f"view_{req_id}")]
+                ])
+            )
+        else:
+            await update.message.reply_text(
+                r"⚠️ *Сообщение не доставлено\!*" + "\n" +
+r"Клиент не получил ваш ответ\. Возможные причины:" + "\n"
+                "• Бот заблокирован\n"
+                "• Технические проблемы Telegram\n"
+                "• Неверные параметры чата\n\n"
+                f"ChatID: `{client_chat_id}`",
+                parse_mode="MarkdownV2",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 Повторить", callback_data=f"retry_{req_id}")],
+                    [InlineKeyboardButton("✏️ Редактировать", callback_data=f"reedit_{req_id}")]
+                ])
+            )
+            
+    except Exception as e:
+        error_msg = f"Ошибка:\n{str(e)}\n\n{traceback.format_exc()}"
+        logger.error(error_msg)
+        
+        # Уведомление администратора
+        await notify_admin(context, error_msg)
+        
+        # Сообщение пользователю
+        await update.message.reply_text(
+            r"⚠️ *Сообщение не доставлено\!*" + "\n" +
+            r"Клиент не получил ваш ответ\. Возможные причины:" + "\n" +
+            "• Бот заблокирован\n" +
+            "• Технические проблемы\n" +
+            "• Неверные параметры чата",
+            parse_mode="MarkdownV2"
+        )
+    
+    return ConversationHandler.END
+
+async def check_client_chat(request_id: str, context: ContextTypes.DEFAULT_TYPE):
+    """Проверяет доступность чата с клиентом"""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT chat_id, user_id FROM requests WHERE request_id = ?", (request_id,))
+        result = cur.fetchone()
+        return result if result else (None, None)
+    finally:
+        conn.close()
+
+# Админ-панель
+async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton("Инженеры", callback_data="admin_engineers")],
+        [InlineKeyboardButton("Рассылка", callback_data="admin_broadcast")],
+        [InlineKeyboardButton("Назад", callback_data="back_to_main")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text("Админ‑панель", reply_markup=reply_markup)
+    else:
+        await update.message.reply_text("Админ‑панель", reply_markup=reply_markup)
+
+async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    stats = {}
+    for status in (STATUS_NEW, STATUS_IN_PROGRESS, STATUS_COMPLETED):
+        cur.execute("SELECT COUNT(*) FROM requests WHERE status=?", (status,))
+        stats[status] = cur.fetchone()[0]
+    conn.close()
+    text = (
+        "Статистика:\n\n"
+        f"Новых: {stats[STATUS_NEW]}\n"
+        f"В работе: {stats[STATUS_IN_PROGRESS]}\n"
+        f"Завершено: {stats[STATUS_COMPLETED]}"
+    )
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="admin_panel")]])
+    )
+
+async def notify_admin(context: ContextTypes.DEFAULT_TYPE, error_msg: str):
+    """Отправляет уведомления администраторам об ошибках"""
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=int(admin_id),
+                text=f"⚠️ Ошибка бота:\n{error_msg[:1000]}..."
+            )
+        except Exception as e:
+            logger.error(f"Ошибка уведомления админа {admin_id}: {str(e)}")
+
+async def admin_engineers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id, full_name, phone, is_active FROM engineers ORDER BY full_name")
+    rows = cur.fetchall()
+    conn.close()
+    if not rows:
+        await query.edit_message_text(
+            "Нет инженеров.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="admin_panel")]])
+        )
+        return
+    lines = ["Инженеры:"]
+    keyboard = []
+    for uid, name, phone, active in rows:
+        status = "🟢" if active else "🔴"
+        action = "deactivate" if active else "activate"
+        label = "❌" if active else "✅"
+        lines.append(f"{status} {name} ({phone})")
+        keyboard.append([InlineKeyboardButton(f"{label} {action}", callback_data=f"toggle_{action}_{uid}")])
+    keyboard.append([InlineKeyboardButton("Назад", callback_data="admin_panel")])
+    await query.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def toggle_engineer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, action, uid = query.data.split('_')
+    new_status = 1 if action == 'activate' else 0
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("UPDATE engineers SET is_active=? WHERE user_id=?", (new_status, uid))
+    conn.commit()
+    conn.close()
+    await admin_engineers(update, context)
+
+# Рассылка
+async def admin_broadcast_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data['awaiting_broadcast'] = True
+    await query.edit_message_text(
+        "Ваша рассылка: отправьте текст в этот чат, или /cancel для отмены.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="admin_panel")]])
+    )
+
+async def handle_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get('awaiting_broadcast'):
+        return
+    context.user_data.pop('awaiting_broadcast', None)
+    text = update.message.text
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT chat_id FROM engineers WHERE is_active=1")
+    engineers = cur.fetchall()
+    conn.close()
+    count = 0
+    for (chat_id,) in engineers:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"Сообщение администратора:\n\n{text}"
+            )
+            count += 1
+        except Exception as e:
+            logger.exception("Ошибка рассылки %s: %s", chat_id, e)
+    await update.message.reply_text(
+        f"Сообщение отправлено {count} инженерам.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="admin_panel")]])
+    )
+
+# Уведомления
+async def notify_engineers(request_id: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Уведомление инженеров о новой заявке"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT company_name, problem_description FROM requests WHERE request_id=?", (request_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return
+    company, description = row
+    cur.execute("SELECT chat_id FROM engineers WHERE is_active=1")
+    engineers = cur.fetchall()
+    conn.close()
+    for (chat_id,) in engineers:
+        try:
+            keyboard = [
+                [InlineKeyboardButton("Взять", callback_data=f"take_{request_id}")],
+                [InlineKeyboardButton("Посмотреть", callback_data=f"view_{request_id}")]
+            ]
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"Новая заявка {request_id}\nКомпания: {company}\nОписание: {description}",
+                reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+        except Exception as e:
+            logger.exception("Ошибка уведомления инженера %s: %s", chat_id, e)
+
+# Отмена действий
+async def cancel_creation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if 'new_request' in context.user_data:
+        context.user_data.pop('new_request')
+    await update.message.reply_text("Создание заявки отменено.")
+    return ConversationHandler.END
+
+async def cancel_registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if 'engineer_registration' in context.user_data:
+        context.user_data.pop('engineer_registration')
+    await update.message.reply_text("Регистрация отменена.")
+    return ConversationHandler.END
+
+async def cancel_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if 'replying_to' in context.user_data:
+        req_id = context.user_data['replying_to']
+        context.user_data.pop('replying_to')
+        await update.callback_query.edit_message_text(
+            "Ответ отменён.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data=f"view_{req_id}")]])
+        )
+    return ConversationHandler.END
+
+# Навигация
+async def back_to_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if is_admin(user_id):
+        await show_admin_panel(update, context)
+    elif is_engineer(user_id):
+        await show_engineer_panel(update, context)
+    else:
+        await start(update, context)
+
+async def back_to_engineer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_engineer_panel(update, context)
+
+# Основная функция
+def main() -> None:
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+
+     # Основные команды
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help))
+    
+    # Общие команды
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel_creation))
+    
+    # Меню
+    app.add_handler(CallbackQueryHandler(list_new_requests, pattern="^list_new$"))
+    app.add_handler(CallbackQueryHandler(list_my_requests, pattern="^list_my$"))
+    app.add_handler(CallbackQueryHandler(back_to_main, pattern="^back_to_main$"))
+    app.add_handler(CallbackQueryHandler(back_to_engineer, pattern="^back_to_engineer$"))
+    app.add_handler(CallbackQueryHandler(show_admin_panel, pattern="^admin_panel$"))
+    app.add_handler(CallbackQueryHandler(admin_stats, pattern="^admin_stats$"))
+    app.add_handler(CallbackQueryHandler(admin_engineers, pattern="^admin_engineers$"))
+    app.add_handler(CallbackQueryHandler(toggle_engineer, pattern="^toggle_"))
+    app.add_handler(CallbackQueryHandler(admin_broadcast_start, pattern="^admin_broadcast$"))
+    
+    # Просмотр и приём заявок
+    app.add_handler(CallbackQueryHandler(view_request, pattern="^view_"))
+    app.add_handler(CallbackQueryHandler(take_request, pattern="^take_"))
+    app.add_handler(CallbackQueryHandler(init_reply, pattern="^reply_"))
+    app.add_handler(CallbackQueryHandler(complete_request, pattern="^complete_"))
+    app.add_handler(CallbackQueryHandler(confirm_completion, pattern="^confirm_complete_"))
+    
+    # Диалоги
+    create_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(create_request_entry, pattern="^create_request$")],
+        states={
+            CREATE_COMPANY: [MessageHandler(filters.TEXT & ~filters.COMMAND, capture_company)],
+            CREATE_DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, capture_description)],
+            CREATE_MEDIA: [MessageHandler(filters.PHOTO | filters.VIDEO, capture_media)],
+            CREATE_LABEL: [MessageHandler(filters.PHOTO, capture_label)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel_creation)]
+    )
+    app.add_handler(create_conv)
+    
+    reg_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(register_engineer_entry, pattern="^register_engineer$")],
+        states={
+            REGISTER_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, capture_engineer_name)],
+            REGISTER_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, capture_engineer_phone)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel_registration)]
+    )
+    app.add_handler(reg_conv)
+    
+    reply_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(init_reply, pattern="^reply_")],
+        states={
+            ENGINEER_REPLY: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_engineer_reply)]
+        },
+        fallbacks=[CallbackQueryHandler(cancel_reply, pattern="^cancel_reply$")]
+    )
+    app.add_handler(reply_conv)
+    
+    # Обработчик текстов для рассылки
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_broadcast))
+    app.add_handler(CommandHandler("check_chat", check_chat))
+
+    # Запуск
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
